@@ -686,13 +686,14 @@
                         <div class="form-group">
                             <label for="email">Email</label>
                             <input type="email" id="email" name="email" placeholder="jane@company.com" required>
-                            <div class="email-status" id="emailStatus"></div>
+                            <div class="email-status" id="emailStatus" aria-live="polite"></div>
                         </div>
                     </div>
                     <div class="form-group">
                         <label for="goals">What are you looking for? <span style="color: var(--text-muted); font-weight: 400;">(optional)</span></label>
                         <textarea id="goals" name="goals" placeholder="More qualified leads, better SEO rankings, faster site, etc."></textarea>
                     </div>
+                    <div id="spamCheck" style="display:flex;justify-content:center;"></div>
                     <div class="form-submit">
                         <button type="submit" class="btn btn-primary">
                             <span>Analyze My Website</span>
@@ -700,7 +701,7 @@
                         </button>
                     </div>
                     <p class="form-microcopy">We'll email you a copy of your results.</p>
-                    <div class="error-banner" id="errorBanner"></div>
+                    <div class="error-banner" id="errorBanner" role="alert"></div>
                 </form>
             </div>
 
@@ -886,12 +887,16 @@
     </script>
 
     <!-- ==================== GRADER LOGIC ==================== -->
+    <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTurnstileReady" async defer onerror="window.spamScriptFailed = true; window.onSpamScriptFail && onSpamScriptFail()"></script>
     <script>
     /* ============================================================
        CONFIGURATION
        Update these values as needed. Everything else is automatic.
        ============================================================ */
-    const GRADER_WEBHOOK_URL = "https://hook.us1.make.com/2in9fm0qlov3wat5pikoqm6y7a27lwvq"; // Make.com webhook -- triggers results email to visitor
+    const IS_LOCAL = location.hostname === 'localhost';
+    // Lead checks and the Make webhook live in our Worker (tools/grader-fetch-worker), never in this page
+    const LEAD_API = IS_LOCAL ? 'http://localhost:8787' : 'https://apd-grader-fetch.dahlia-271.workers.dev';
+    const TURNSTILE_SITEKEY = IS_LOCAL ? '1x00000000000000000000AA' : '0x4AAAAAAG088lPykKGltT8y';
     const BOOKING_URL = "contact"; // Where the "Book a call" button sends people
     const PAGESPEED_KEY = "AIzaSyCeYC4z-nDAJhD6t-9HlKc_PhESY3jvs50"; // Google PageSpeed Insights API key -- get a free key at console.cloud.google.com (enable the PageSpeed Insights API, no billing required)
     /* ============================================================ */
@@ -906,39 +911,78 @@
     const errorBanner = document.getElementById('errorBanner');
     const loadingSteps = document.querySelectorAll('#loadingSteps .loading-step');
 
-    // ===== Email MX validation =====
+    // ===== Email check (real domain, can receive mail, not a throwaway) =====
     const emailInput = document.getElementById('email');
     const emailStatus = document.getElementById('emailStatus');
-    let mxCache = {};
+    const domainCache = {};
 
+    emailInput.addEventListener('input', () => { emailStatus.textContent = ''; });
     emailInput.addEventListener('blur', async () => {
         const val = emailInput.value.trim();
-        if (!val || !val.includes('@') || !val.includes('.')) { emailStatus.textContent = ''; return; }
-        const domain = val.split('@')[1];
-        if (!domain) return;
-        if (mxCache[domain] !== undefined) {
-            showEmailStatus(mxCache[domain]);
-            return;
+        const domain = (val.split('@')[1] || '').toLowerCase();
+        if (!domain.includes('.')) { emailStatus.textContent = ''; return; }
+        if (!domainCache[domain]) {
+            emailStatus.textContent = 'Checking...';
+            emailStatus.className = 'email-status checking';
+            try {
+                const res = await postJson('/domain', { domain });
+                if (res.reason !== 'rate') domainCache[domain] = res;
+            } catch (_) { /* the submit step checks again */ }
         }
-        emailStatus.textContent = 'Checking...';
-        emailStatus.className = 'email-status checking';
-        try {
-            const res = await fetch(`https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=MX`);
-            const data = await res.json();
-            const valid = !!(data.Answer && data.Answer.length > 0);
-            mxCache[domain] = valid;
-            showEmailStatus(valid);
-        } catch (_) { emailStatus.textContent = ''; }
+        if (emailInput.value.trim() !== val) return; // they kept typing
+        if (domainCache[domain]) showEmailStatus(domainCache[domain]);
+        else emailStatus.textContent = '';
     });
 
-    function showEmailStatus(valid) {
-        if (valid) {
-            emailStatus.textContent = '✓ Looks good';
-            emailStatus.className = 'email-status valid';
-        } else {
-            emailStatus.textContent = '⚠ This domain cannot receive email. Please double-check';
-            emailStatus.className = 'email-status invalid';
-        }
+    function showEmailStatus(result) {
+        emailStatus.textContent = result.ok ? '✓ Looks good' : '⚠ ' + result.error;
+        emailStatus.className = 'email-status ' + (result.ok ? 'valid' : 'invalid');
+    }
+
+    async function postJson(path, body) {
+        const res = await fetch(LEAD_API + path, {
+            method: 'POST',
+            keepalive: true,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        return res.json();
+    }
+
+    // ===== Spam check (Cloudflare Turnstile, invisible for most people) =====
+    let spamWidget = null;
+    let spamToken = '';
+    let spamWaiters = [];
+    let spamInteracting = false;
+    function answerSpamWaiters(token) { spamWaiters.forEach(fn => fn(token)); spamWaiters = []; }
+    window.onSpamScriptFail = () => answerSpamWaiters('');
+    window.onTurnstileReady = function() {
+        spamWidget = turnstile.render('#spamCheck', {
+            sitekey: TURNSTILE_SITEKEY,
+            appearance: 'interaction-only',
+            callback: (token) => { spamInteracting = false; spamToken = token; answerSpamWaiters(token); },
+            'before-interactive-callback': () => { spamInteracting = true; },
+            'after-interactive-callback': () => { spamInteracting = false; },
+            'expired-callback': () => { spamToken = ''; },
+            'error-callback': () => { spamToken = ''; }
+        });
+    };
+    function getSpamToken() {
+        if (spamToken) return Promise.resolve(spamToken);
+        if (window.spamScriptFailed) return Promise.resolve('');
+        return new Promise(resolve => {
+            spamWaiters.push(resolve);
+            // Wait up to 20 seconds, but never cut off someone who is answering the check
+            const started = Date.now();
+            const timer = setInterval(() => {
+                if (spamToken) return clearInterval(timer);
+                if (!spamInteracting && Date.now() - started > 20000) { clearInterval(timer); resolve(''); }
+            }, 500);
+        });
+    }
+    function resetSpamCheck() {
+        spamToken = '';
+        if (spamWidget !== null) turnstile.reset(spamWidget);
     }
 
     // ===== Form submit =====
@@ -957,8 +1001,6 @@
             showError("Please wait a moment before submitting again.");
             return;
         }
-        localStorage.setItem(RL_KEY, String(now));
-
         let url = document.getElementById('url').value.trim();
         const name = document.getElementById('name').value.trim();
         const email = document.getElementById('email').value.trim();
@@ -978,24 +1020,49 @@
             return;
         }
 
+        // Check the email and that this is a person, before any work starts
+        const submitBtn = form.querySelector('button[type="submit"]');
+        const btnLabel = submitBtn.querySelector('span');
+        const btnText = btnLabel.textContent;
+        submitBtn.disabled = true;
+        btnLabel.textContent = 'Checking...';
+        let check, token = '';
+        try {
+            token = await getSpamToken();
+            if (!token) check = { ok: false, error: "The spam check did not load. Please turn off any ad blocker for this page and try again." };
+            else check = await postJson('/check', { url, name, email, goals, token });
+        } catch (_) {
+            check = { ok: false, error: "We couldn't reach our server. Please check your connection and try again." };
+        }
+        submitBtn.disabled = false;
+        btnLabel.textContent = btnText;
+        if (token) resetSpamCheck(); // each check works once
+        if (!check.ok) {
+            if (['format', 'disposable', 'nomail'].includes(check.reason)) {
+                showEmailStatus(check);
+                emailInput.focus();
+            }
+            showError(check.error || "Something went wrong. Please try again.");
+            return;
+        }
+        const ticket = check.ticket;
+        localStorage.setItem(RL_KEY, String(now));
+
         // Show loading
         graderCard.style.display = 'none';
         loadingWrap.style.display = 'block';
         loadingWrap.scrollIntoView({ behavior: 'smooth', block: 'center' });
 
-        // Capture the lead early, so we still have them if analysis partially fails
-        sendLead({ url, name, email, goals, stage: 'analysis_started' });
-
         try {
             const report = await analyzeWebsite(url);
             renderResults(report, url, email);
             // Send enriched lead with scores
-            sendLead({ url, name, email, goals, stage: 'analysis_complete', scores: report.scores, overall: report.overall });
+            sendLead({ ticket, stage: 'analysis_complete', scores: report.scores, overall: report.overall });
         } catch (err) {
             console.error(err);
             // Soft fail: still show a graceful result so the visitor feels taken care of
             renderFallbackResults(url, email);
-            sendLead({ url, name, email, goals, stage: 'analysis_failed', error: String(err && err.message || err) });
+            sendLead({ ticket, stage: 'analysis_failed', error: String(err && err.message || err) });
         }
     });
 
@@ -1004,16 +1071,13 @@
         errorBanner.style.display = 'block';
     }
 
-    function sendLead(payload) {
-        if (!GRADER_WEBHOOK_URL) return;
-        try {
-            fetch(GRADER_WEBHOOK_URL, {
-                method: 'POST',
-                keepalive: true, // real JSON so Make can read the fields; Make webhooks allow CORS
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(Object.assign({ source: 'website-grader', ts: new Date().toISOString() }, payload))
-            });
-        } catch (_) { /* silent */ }
+    async function sendLead(payload) {
+        for (let i = 0; i < 2; i++) {
+            try {
+                await postJson('/lead', payload); // the Worker retries Make and keeps the lead if Make is down
+                return;
+            } catch (_) { /* try once more */ }
+        }
     }
 
     // ===== Animate loading steps =====
